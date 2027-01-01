@@ -11,7 +11,7 @@
 
 # kratos-fast-timeout
 
-Timeout override middleware with route-based scope and fast-path shortening.
+Kratos middleware that shortens the timeout on the chosen routes: most routes get cut off soon, while a few slow ones keep the long timeout of the service.
 
 ---
 
@@ -25,10 +25,10 @@ Timeout override middleware with route-based scope and fast-path shortening.
 
 ## Main Features
 
-- ⏱️ **Fast Timeout**: Shorten timeout on specific routes via route scope configuration
-- 🎯 **Route Scope**: INCLUDE/EXCLUDE mode to choose which routes get fast timeout
-- 🔄 **Context-Based**: Integrates with Go context timeout mechanism (shortest wins)
-- 🪵 **Debug Logs**: Each route match goes to the logger at debug level, and the logger level decides if it shows
+- ⏱️ **Fast Timeout**: One short timeout on the chosen routes, the service timeout on the rest
+- 🎯 **Route Scope**: List the slow routes to leave out, otherwise list the routes to shorten
+- 🪵 **Timeout Logs**: When the fast timeout is reached, a warning tells the operation, the timeout and the elapsed time
+- 🔍 **Known Cause**: `context.Cause(ctx)` tells a fast timeout apart from the service timeout
 
 ## Installation
 
@@ -40,10 +40,10 @@ go get github.com/yylego/kratos-fast-timeout
 
 A context timeout can be shortened but not extended, so "give a few slow routes more time" is set up in reverse:
 
-1. Set the service timeout to the long time the slow routes need.
+1. Set the service timeout to the long time the slow routes need. **When it is not set, Kratos uses 1 second**, and then a fast timeout of 3 seconds does nothing and the slow routes get 1 second too.
 2. Use `NewExclude` to leave out the slow routes, and this middleware cuts each remaining route down to the fast timeout.
 
-An upstream deadline that is tight to begin with stays as it is and does not get stretched.
+The route scope comes from [kratos-auth](https://github.com/yylego/kratos-auth), which needs no auth setup here.
 
 ## Usage
 
@@ -52,24 +52,69 @@ import (
     "log/slog"
     "time"
 
-    "github.com/go-kratos/kratos/v3/transport/grpc"
+    "github.com/go-kratos/kratos/v3/transport/http"
     "github.com/yylego/kratos-auth/authkratos"
     "github.com/yylego/kratos-fast-timeout/fastkratostimeout"
+
+    pb "demo-project/api/v1" // the code generated from proto
 )
 
-func newGRPCServer(logger *slog.Logger) *grpc.Server {
+func newHTTPServer(logger *slog.Logger) *http.Server {
     // Each route except the slow report export gets 3 seconds
-    slowScope := authkratos.NewExclude("/api.v1.Demo/ExportReport")
-    cfg := fastkratostimeout.NewConfig(slowScope, 3*time.Second)
+    routeScope := authkratos.NewExclude(pb.OperationDemoExportReport)
+    cfg := fastkratostimeout.NewConfig(routeScope, 3*time.Second)
 
-    return grpc.NewServer(
-        grpc.Timeout(5*time.Minute), // The service timeout, set to what the slowest route needs
-        grpc.Middleware(fastkratostimeout.NewMiddleware(cfg, logger)),
+    return http.NewServer(
+        http.Timeout(5*time.Minute), // the service timeout, set to what the slowest route needs
+        http.Middleware(fastkratostimeout.NewMiddleware(cfg, logger)),
     )
 }
 ```
 
-The fast timeout must be above zero: a value of 0 and below makes `NewMiddleware` panic at startup, since each matched request would time out at once.
+- With gRPC, pass the same middleware to `grpc.Middleware`, and set `grpc.Timeout` too.
+- Take the operation from the generated constants. A misspelled name matches nothing and no mistake is reported, so the slow route gets cut off.
+- To shorten each route, use `authkratos.NewExclude()` with no operations.
+- The timeout covers what comes next in the chain. Put this middleware ahead of the auth one to count the auth time too.
+- `NewMiddleware` panics at startup when the timeout is below 1ms, since that comes from a missing unit: `NewConfig(routeScope, 3)` means 3 nanoseconds. It also panics when there is no route scope.
+
+### More Than One Fast Timeout
+
+Stack two of them, and the shortest one wins:
+
+```go
+http.Middleware(
+    fastkratostimeout.NewMiddleware(fastkratostimeout.NewConfig(authkratos.NewExclude(pb.OperationDemoExportReport), 10*time.Second), logger),
+    fastkratostimeout.NewMiddleware(fastkratostimeout.NewConfig(authkratos.NewInclude(pb.OperationDemoLogin), 3*time.Second), logger),
+)
+```
+
+## Effects of the Timeout
+
+**The request code has to stop on its own.** The timeout cancels the context, so pass `ctx` to database and network requests. Code that ignores it runs to the end, and the client waits.
+
+**One warning is logged**, even when the request code returns success, since a swallowed timeout can look like a success with no data:
+
+```json
+{
+  "level": "WARN",
+  "msg": "fast-kratos-timeout: fast timeout reached",
+  "operation": "/api.v1.Demo/ListPages",
+  "fast-timeout": 3000000000,
+  "elapsed": 3000412000,
+  "failed": true
+}
+```
+
+The numbers are in nanoseconds with the JSON format, and read as `3s` with the text format. An elapsed time much beyond the timeout means the request code ignores the context. This log does not show up when the service timeout comes first, and when the client disconnects.
+
+**What the request code returns is forwarded unchanged.** When the request code returns `context.DeadlineExceeded` as is, HTTP clients get 500 and gRPC clients get `DeadlineExceeded`. To give HTTP clients 504, return `errors.GatewayTimeout(reason, message)` of Kratos in the request code.
+
+## Scope Limits
+
+- **Hand-attached routes are not shortened.** Those added with `srv.HandleFunc`, `srv.HandlePrefix` do not go through Kratos middleware. The service timeout does count there, so a long one makes these routes long too.
+- **gRPC streams are not shortened.** Kratos does not hand the new context to the stream, so passing it to `grpc.StreamMiddleware` has no effect.
+- **HTTP streams are shortened as a whole.** A stream that keeps sending gets cut off at the fast timeout, so list it among the slow routes.
+- **Reading the HTTP request is not counted.** The generated code reads the whole request first, so the service timeout is what limits a slow upload.
 
 ---
 
@@ -106,11 +151,11 @@ New code contributions, follow this process:
 2. **Clone**: Clone the forked project (`git clone https://github.com/yourname/repo-name.git`).
 3. **Navigate**: Navigate to the cloned project (`cd repo-name`)
 4. **Branch**: Create a feature branch (`git checkout -b feature/xxx`).
-5. **Code**: Implement the changes with comprehensive tests
+5. **Code**: Implement the changes, with tests on the main use cases
 6. **Testing**: (Golang project) Ensure tests pass (`go test ./...`) and follow Go code style conventions
 7. **Documentation**: Update documentation to support client-facing changes
 8. **Stage**: Stage changes (`git add .`)
-9. **Commit**: Commit changes (`git commit -m "Add feature xxx"`) ensuring backward compatible code
+9. **Commit**: Commit changes (`git commit -m "Add feature xxx"`)
 10. **Push**: Push to the branch (`git push origin feature/xxx`).
 11. **PR**: Open a merge request on GitHub (on the GitHub webpage) with detailed description.
 

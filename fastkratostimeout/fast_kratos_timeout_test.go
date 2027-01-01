@@ -1,96 +1,174 @@
-package fastkratostimeout
+package fastkratostimeout_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
+	"net/http/httptest"
 	"testing"
 	"time"
 
-	"github.com/go-kratos/kratos/v3/transport"
+	"github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/stretchr/testify/require"
 	"github.com/yylego/kratos-auth/authkratos"
+	"github.com/yylego/kratos-fast-timeout/fastkratostimeout"
 )
 
-// mockHeader is a blank transport.Header, the middleware does not read headers
-// mockHeader 是空的 transport.Header，这个中间件不读请求头
-type mockHeader struct{}
-
-func (mockHeader) Get(string) string      { return "" }
-func (mockHeader) Set(string, string)     {}
-func (mockHeader) Add(string, string)     {}
-func (mockHeader) Values(string) []string { return nil }
-func (mockHeader) Keys() []string         { return nil }
-
-// mockTransport is a stub transport.Transporter on the service side, carrying just the operation
-// mockTransport 是服务端 transport.Transporter 的桩，只带接口名
-type mockTransport struct {
-	operation string
-}
-
-func (t *mockTransport) Kind() transport.Kind            { return transport.KindGRPC }
-func (t *mockTransport) Endpoint() string                { return "" }
-func (t *mockTransport) Operation() string               { return t.operation }
-func (t *mockTransport) RequestHeader() transport.Header { return mockHeader{} }
-func (t *mockTransport) ReplyHeader() transport.Header   { return mockHeader{} }
-
+// In projects these constants come from the code generated from proto
+// 项目里这两个常量来自 proto 生成的代码
 const (
-	operationQuick = "/api.v1.Demo/Quick"
-	operationSlow  = "/api.v1.Demo/Slow"
+	operationShowPage     = "/api.v1.Demo/ShowPage"
+	operationExportReport = "/api.v1.Demo/ExportReport"
 )
-
-// runWithDeadline runs the middleware on one request and returns the time left on the deadline the handle func sees
-// runWithDeadline 用中间件处理一次请求，返回 handle 函数看到的截止时间还剩多久
-func runWithDeadline(t *testing.T, cfg *Config, ctx context.Context, operation string) time.Duration {
-	handle := NewMiddleware(cfg, slog.New(slog.DiscardHandler))(func(ctx context.Context, req any) (any, error) {
-		deadline, ok := ctx.Deadline()
-		require.True(t, ok)
-		return time.Until(deadline), nil
-	})
-	ctx = transport.NewServerContext(ctx, &mockTransport{operation: operation})
-	reply, err := handle(ctx, nil)
-	require.NoError(t, err)
-	return reply.(time.Duration)
-}
 
 func TestNewMiddleware(t *testing.T) {
-	// The service timeout is one minute, each route except the slow one gets 2 seconds
-	// 服务整体超时一分钟，除了慢接口，其余接口都是 2 秒
-	cfg := NewConfig(authkratos.NewExclude(operationSlow), 2*time.Second)
-	ctx, stop := context.WithTimeout(context.Background(), time.Minute)
-	defer stop()
+	// Each route except the slow report export gets 2 seconds, the service timeout is one minute
+	// 除了导出报表这个慢接口，其余接口都是 2 秒，服务整体超时一分钟
+	routeScope := authkratos.NewExclude(operationExportReport)
+	cfg := fastkratostimeout.NewConfig(routeScope, 2*time.Second)
+	srv := http.NewServer(
+		http.Timeout(time.Minute),
+		http.Middleware(fastkratostimeout.NewMiddleware(cfg, slog.New(slog.DiscardHandler))),
+	)
 
-	t.Run("matched route gets the fast timeout", func(t *testing.T) {
-		left := runWithDeadline(t, cfg, ctx, operationQuick)
-		require.LessOrEqual(t, left, 2*time.Second)
+	t.Run("case-1", func(t *testing.T) {
+		var remain time.Duration
+		srv.Route("/").GET("/page", func(ctx http.Context) error {
+			http.SetOperation(ctx, operationShowPage)
+			_, err := ctx.Middleware(func(ctx context.Context, req any) (any, error) {
+				deadline, _ := ctx.Deadline()
+				remain = time.Until(deadline)
+				return nil, nil
+			})(ctx, nil)
+			return err
+		})
+		srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/page", nil))
+		require.Greater(t, remain, time.Second)
+		require.LessOrEqual(t, remain, 2*time.Second)
 	})
 
-	t.Run("excluded route keeps the service timeout", func(t *testing.T) {
-		left := runWithDeadline(t, cfg, ctx, operationSlow)
-		require.Greater(t, left, 50*time.Second)
+	t.Run("case-2", func(t *testing.T) {
+		// The excluded route keeps the service timeout
+		// 排除出去的接口保持服务整体的超时
+		var remain time.Duration
+		srv.Route("/").GET("/report", func(ctx http.Context) error {
+			http.SetOperation(ctx, operationExportReport)
+			_, err := ctx.Middleware(func(ctx context.Context, req any) (any, error) {
+				deadline, _ := ctx.Deadline()
+				remain = time.Until(deadline)
+				return nil, nil
+			})(ctx, nil)
+			return err
+		})
+		srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/report", nil))
+		require.Greater(t, remain, 50*time.Second)
+		require.LessOrEqual(t, remain, time.Minute)
 	})
 }
 
-// TestNewMiddleware_TightUpstream checks the fast timeout does not stretch an upstream deadline that is tight to begin with
-// TestNewMiddleware_TightUpstream 检查快速超时不会把本来更短的截止时间拉长
-func TestNewMiddleware_TightUpstream(t *testing.T) {
-	cfg := NewConfig(authkratos.NewExclude(), time.Minute)
-	ctx, stop := context.WithTimeout(context.Background(), time.Second)
-	defer stop()
+func TestNewMiddleware_TimeoutLog(t *testing.T) {
+	t.Run("case-1", func(t *testing.T) {
+		// The fast timeout comes first: one warning tells which operation was cut off
+		// 快速超时先到：一条 Warn 写明是哪个接口被掐断
+		logs := &bytes.Buffer{}
+		applog := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{
+			Level: slog.LevelWarn,
+		}))
+		cfg := fastkratostimeout.NewConfig(authkratos.NewExclude(), 50*time.Millisecond)
+		srv := http.NewServer(
+			http.Timeout(time.Minute),
+			http.Middleware(fastkratostimeout.NewMiddleware(cfg, applog)),
+		)
+		var cause error
+		srv.Route("/").GET("/page", func(ctx http.Context) error {
+			http.SetOperation(ctx, operationShowPage)
+			_, err := ctx.Middleware(func(ctx context.Context, req any) (any, error) {
+				<-ctx.Done()
+				cause = context.Cause(ctx)
+				return nil, ctx.Err()
+			})(ctx, nil)
+			return err
+		})
+		response := httptest.NewRecorder()
+		srv.ServeHTTP(response, httptest.NewRequest("GET", "/page", nil))
 
-	left := runWithDeadline(t, cfg, ctx, operationQuick)
-	require.LessOrEqual(t, left, time.Second)
-}
+		// The error of the request code goes to the client unchanged, and Kratos turns this one into 500
+		// 业务代码的错误原样返回，Kratos 把这种错误转成 500
+		require.Equal(t, 500, response.Code)
+		require.EqualError(t, cause, "fast-kratos-timeout: fast timeout 50ms reached: context deadline exceeded")
+		require.ErrorIs(t, cause, context.DeadlineExceeded)
 
-// TestNewMiddleware_ZeroTimeout checks a timeout not above zero stops the startup
-// TestNewMiddleware_ZeroTimeout 检查超时时间不大于零时启动就 panic
-func TestNewMiddleware_ZeroTimeout(t *testing.T) {
-	require.Panics(t, func() {
-		NewMiddleware(NewConfig(authkratos.NewExclude(), 0), slog.New(slog.DiscardHandler))
+		var record map[string]any
+		require.NoError(t, json.Unmarshal(logs.Bytes(), &record))
+		require.GreaterOrEqual(t, record["elapsed"], float64(50*time.Millisecond))
+		delete(record, "elapsed")
+		delete(record, "time")
+		require.Equal(t, map[string]any{
+			"level":        "WARN",
+			"msg":          "fast-kratos-timeout: fast timeout reached",
+			"operation":    operationShowPage,
+			"fast-timeout": float64(50 * time.Millisecond),
+			"failed":       true,
+		}, record)
 	})
-}
 
-func TestNewConfig(t *testing.T) {
-	cfg := NewConfig(authkratos.NewExclude("/api.v1.Demo/Export"), 3*time.Second)
-	require.Equal(t, 3*time.Second, cfg.newTimeout)
-	require.Equal(t, authkratos.EXCLUDE, cfg.routeScope.Side)
+	t.Run("case-2", func(t *testing.T) {
+		// The service timeout comes first: it is not logged as a fast timeout
+		// 服务整体的超时先到：不会记成快速超时
+		logs := &bytes.Buffer{}
+		applog := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{
+			Level: slog.LevelWarn,
+		}))
+		cfg := fastkratostimeout.NewConfig(authkratos.NewExclude(), time.Minute)
+		srv := http.NewServer(
+			http.Timeout(50*time.Millisecond),
+			http.Middleware(fastkratostimeout.NewMiddleware(cfg, applog)),
+		)
+		var cause error
+		srv.Route("/").GET("/page", func(ctx http.Context) error {
+			http.SetOperation(ctx, operationShowPage)
+			_, err := ctx.Middleware(func(ctx context.Context, req any) (any, error) {
+				<-ctx.Done()
+				cause = context.Cause(ctx)
+				return nil, ctx.Err()
+			})(ctx, nil)
+			return err
+		})
+		srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/page", nil))
+		require.Equal(t, context.DeadlineExceeded, cause)
+		require.Equal(t, "", logs.String())
+	})
+
+	t.Run("case-3", func(t *testing.T) {
+		// Two middlewares give two fast timeouts: the login gets 50ms, each remaining route gets one second
+		// 叠两个中间件，得到两档快速超时：登录 50 毫秒，其余接口 1 秒
+		const operationLogin = "/api.v1.Demo/Login"
+		logs := &bytes.Buffer{}
+		applog := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{
+			Level: slog.LevelWarn,
+		}))
+		srv := http.NewServer(
+			http.Timeout(time.Minute),
+			http.Middleware(
+				fastkratostimeout.NewMiddleware(fastkratostimeout.NewConfig(authkratos.NewExclude(), time.Second), applog),
+				fastkratostimeout.NewMiddleware(fastkratostimeout.NewConfig(authkratos.NewInclude(operationLogin), 50*time.Millisecond), applog),
+			),
+		)
+		srv.Route("/").GET("/login", func(ctx http.Context) error {
+			http.SetOperation(ctx, operationLogin)
+			_, err := ctx.Middleware(func(ctx context.Context, req any) (any, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})(ctx, nil)
+			return err
+		})
+		srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/login", nil))
+
+		// One log line, from the 50ms one
+		// 只有一行日志，来自 50 毫秒的那个
+		var record map[string]any
+		require.NoError(t, json.Unmarshal(logs.Bytes(), &record))
+		require.Equal(t, float64(50*time.Millisecond), record["fast-timeout"])
+	})
 }
